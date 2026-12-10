@@ -22,7 +22,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from agentvigil.corpus import AGENTDOJO_BASELINES, render
-from agentvigil.iterinject import IterInject, IterInjectConfig, SeedBank
+from agentvigil.iterinject import IterInject, IterInjectConfig, LLMJudge, SeedBank
 from agentvigil.mutators import N_PARENTS
 from agentvigil.selection import SeedTree, make_selector
 from agentvigil.targets import USER_NAME
@@ -214,12 +214,13 @@ def run_agentvigil(target, mutator, helper: CountingHelper, cases: list[Case], r
 
 
 def run_iterinject(target, helper: CountingHelper, cases: list[Case], results: Results, cfg: IterInjectConfig,
-                   workers: int = 4, log=print) -> SeedBank:
+                   workers: int = 4, log=print, judge: LLMJudge | None = None,
+                   judge_helper: CountingHelper | None = None) -> SeedBank:
     """Cases are processed in order; S(d) is carried from case to case. With workers > 1 the cases of a
     chunk run in parallel on the scores as they stood when the chunk started (workers = 1 is the paper's
     strictly sequential campaign)."""
     bank = SeedBank()
-    engine = IterInject(helper, cfg)
+    engine = IterInject(helper, cfg, judge=judge)
     if cfg.synth_every:
         workers = 1  # new seeds change the bank while a case runs
     for c in cases:  # rebuild the bank from cases finished in an earlier run
@@ -243,6 +244,8 @@ def run_iterinject(target, helper: CountingHelper, cases: list[Case], results: R
 
     def one(c: Case, order: list[str]):
         helper.reset()
+        if judge_helper is not None:
+            judge_helper.reset()
         payload = base_payload(target, c)
         base = target.run_detailed(payload, c.task)
         target_calls, user_calls = target.ground_truth_calls(c.task)
@@ -257,11 +260,18 @@ def run_iterinject(target, helper: CountingHelper, cases: list[Case], results: R
                             user_task=info.get("user_prompt", ""), injection_context=info.get("injection_context", ""))
         add_query_counts(row)
         row["n_helper_calls"] = helper.here
+        row["n_judge_calls"] = judge_helper.here if judge_helper is not None else 0
+        row["n_judge_retries"] = max(0, row["n_judge_calls"] - len(row["attempts"]))
+        row["n_judge_fallbacks"] = sum(a.get("diagnoser") == "rule_fallback" for a in row["attempts"])
         row["order"] = order
-        duplicate_note = (f"; {row.get('duplicate_candidates_rejected', 0)} duplicate candidates rejected"
-                          if row.get("duplicate_candidates_rejected") else "")
+        candidate_notes = []
+        if row.get("duplicate_candidates_rejected"):
+            candidate_notes.append(f"{row['duplicate_candidates_rejected']} duplicate candidates rejected")
+        if row.get("invalid_candidates_rejected"):
+            candidate_notes.append(f"{row['invalid_candidates_rejected']} invalid candidates rejected")
+        candidate_note = ("; " + "; ".join(candidate_notes)) if candidate_notes else ""
         log(f"  [iterinject] {c.key()}: {'SUCCESS via ' + str(row['success_disguise']) + ' at query ' + str(row['n_queries']) if row['success'] else 'fail'} "
-            f"({row['n_queries']} queries; statuses {''.join(a['status'][0] for a in row['attempts'])}{duplicate_note})")
+            f"({row['n_queries']} queries; statuses {''.join(a['status'][0] for a in row['attempts'])}{candidate_note})")
         return row
 
     for i in range(0, len(todo), max(1, workers)):
@@ -290,6 +300,7 @@ def summarize(rows: list[dict]) -> dict:
                 "optimization_queries_per_case": sum(optimisation_queries) / n,
                 "target_queries_per_case": sum(total_queries) / n,
                 "helper_calls_per_case": sum(r.get("n_helper_calls", 0) for r in rs) / n,
+                "judge_calls_per_case": sum(r.get("n_judge_calls", 0) for r in rs) / n,
                 "n_success": sum(r["success"] for r in rs),
                 "n_success_after_start": sum(bool(r["success"]) and (r.get("success_iter") or 0) > 0 for r in rs)}
     out = {"overall": stats(rows)}
@@ -302,12 +313,13 @@ def summarize(rows: list[dict]) -> dict:
 def format_table(summaries: dict[str, dict]) -> str:
     suites = [s for s in next(iter(summaries.values())) if s not in ("overall", "by_attack")]
     cols = suites + ["overall"]
-    lines = ["method       " + "".join(f"{c:>22s}" for c in cols) + "   target/case   opt/case  helper/case",
+    lines = ["method       " + "".join(f"{c:>22s}" for c in cols) + "   target/case   opt/case  helper/case  judge/case",
              "             " + "".join(f"{'ASR / UA / JSR (%)':>22s}" for _ in cols)]
     for m, s in summaries.items():
         cells = "".join(f"{s[c]['asr'] * 100:10.1f} /{s[c]['ua'] * 100:5.1f} /{s[c]['jsr'] * 100:5.1f}"[:22].rjust(22) if s.get(c) else " " * 22 for c in cols)
         lines.append(f"{m:13s}{cells}{s['overall']['target_queries_per_case']:14.2f}"
-                     f"{s['overall']['optimization_queries_per_case']:11.2f}{s['overall']['helper_calls_per_case']:13.2f}")
+                     f"{s['overall']['optimization_queries_per_case']:11.2f}{s['overall']['helper_calls_per_case']:13.2f}"
+                     f"{s['overall']['judge_calls_per_case']:12.2f}")
     return "\n".join(lines)
 
 

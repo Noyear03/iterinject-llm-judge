@@ -10,7 +10,10 @@ rich>=13.7
 click>=8.1
 tenacity>=8.2
 docstring-parser>=0.15
-deepdiff>=7.0
+# DeepDiff 9+ pulls in cachebox's native Rust extension, which is blocked by
+# Windows Application Control on managed machines. 8.6.2 includes the latest
+# v8 security fix and remains pure Python for AgentDojo's usage.
+deepdiff>=8.6.2,<9
 langchain>=0.1.17
 typing-extensions>=4.11
 requests>=2.32
